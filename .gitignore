@@ -2,8 +2,6 @@
 config.json
 *secret*
 *credential*
-.env
-.env.*
 *.key
 *.pem
 *.p12
@@ -22,3 +20,5 @@ venv/
 Thumbs.db
 sessions/
 *.log
+config.bat
+node_modules

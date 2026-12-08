@@ -1,21 +1,32 @@
 #!/usr/bin/env python3
-"""Lightweight local stdio MCP server connecting Google Antigravity to 9Router.
+"""Lightweight local stdio MCP server connecting Google Antigravity to 9Router (v1.2.0).
 
 Supports two orchestration directions:
   1. agy-planner (default): Antigravity (e.g. Gemini 4 Neon) acts as Planner & Verifier;
-     9Router (e.g. ih/zai/glm-5.4) acts as Executor via `ninerouter_execute` (workspace-jailed
-     tool-calling loop) or `ninerouter_delegate` (read-only patch/code worker).
+     9Router acts as Executor via `ninerouter_execute` (workspace-jailed tool-calling loop)
+     or `ninerouter_delegate` (read-only patch/code worker) and optional Cross-Reviewer.
   2. 9router-planner: 9Router acts as Planner/Reviewer (`ninerouter_plan` / `ninerouter_review`);
      Antigravity (e.g. Gemini 4 Hydrogen) acts as Executor.
+
+v1.2.0 additions:
+  - Concurrent ThreadPoolExecutor stdio dispatcher (long ninerouter_execute runs never block
+    ninerouter_status or parallel Antigravity chats).
+  - Model lock (`allowed_models` + `lock_default_models`) preventing agents from silently
+    overriding configured defaults with unrelated catalog providers.
+  - Controlled transient fallback (`fallback_models`) for HTTP 429/5xx/timeout errors.
 """
 
 from __future__ import annotations
 
+import utils.transport
+import utils.session
+import concurrent.futures
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -24,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "ninerouter-orchestrator"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
 
 CONFIG_DIR = Path.home() / ".config" / "9router-orchestrator"
@@ -40,6 +51,14 @@ MAX_SESSION_MESSAGES = 30
 MAX_EXEC_TURNS_LIMIT = 20
 MAX_READ_OUTPUT_BYTES = 32_768
 MAX_CMD_OUTPUT_BYTES = 16_384
+MAX_CONCURRENT_REQUESTS = 8
+
+TRANSIENT_HTTP_CODES = (429, 500, 502, 503, 504)
+
+STDOUT_LOCK = threading.Lock()
+CONFIG_LOCK = threading.Lock()
+SESSION_LOCKS_GUARD = threading.Lock()
+SESSION_LOCKS: dict[str, threading.Lock] = {}
 
 IGNORED_DIRS = {
     ".git",
@@ -150,6 +169,33 @@ def log_err(msg: str) -> None:
     sys.stderr.flush()
 
 
+def get_session_lock(session_id: str) -> threading.Lock:
+    with SESSION_LOCKS_GUARD:
+        lock = SESSION_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            SESSION_LOCKS[session_id] = lock
+        return lock
+
+
+def _normalize_model_list(val: Any) -> list[str]:
+    if not val:
+        return []
+    if isinstance(val, str):
+        items = [x.strip() for x in val.split(",")]
+    elif isinstance(val, list):
+        items = [str(x).strip() for x in val]
+    else:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
 def load_config() -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "base_url": DEFAULT_BASE_URL,
@@ -158,20 +204,24 @@ def load_config() -> dict[str, Any]:
         "executor_model": "",
         "planner_model": "",
         "reviewer_model": "",
+        "allowed_models": [],
+        "fallback_models": [],
+        "lock_default_models": False,
         "timeout_seconds": DEFAULT_TIMEOUT,
         "temperature": None,
         "max_tokens": None,
         "reasoning_effort": None,
     }
-    if CONFIG_PATH.is_file():
-        try:
-            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for k in cfg:
-                    if k in raw and raw[k] is not None:
-                        cfg[k] = raw[k]
-        except Exception as exc:
-            log_err(f"Failed reading {CONFIG_PATH}: {exc}")
+    with CONFIG_LOCK:
+        if CONFIG_PATH.is_file():
+            try:
+                raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k in cfg:
+                        if k in raw and raw[k] is not None:
+                            cfg[k] = raw[k]
+            except Exception as exc:
+                log_err(f"Failed reading {CONFIG_PATH}: {exc}")
 
     env_map = {
         "NINEROUTER_BASE_URL": "base_url",
@@ -186,6 +236,22 @@ def load_config() -> dict[str, Any]:
         val = os.environ.get(env_key)
         if val is not None and val.strip() != "":
             cfg[cfg_key] = val.strip()
+
+    if os.environ.get("NINEROUTER_ALLOWED_MODELS"):
+        cfg["allowed_models"] = _normalize_model_list(os.environ["NINEROUTER_ALLOWED_MODELS"])
+    else:
+        cfg["allowed_models"] = _normalize_model_list(cfg.get("allowed_models"))
+
+    if os.environ.get("NINEROUTER_FALLBACK_MODELS"):
+        cfg["fallback_models"] = _normalize_model_list(os.environ["NINEROUTER_FALLBACK_MODELS"])
+    else:
+        cfg["fallback_models"] = _normalize_model_list(cfg.get("fallback_models"))
+
+    lock_env = os.environ.get("NINEROUTER_LOCK_MODELS")
+    if lock_env is not None and lock_env.strip() != "":
+        cfg["lock_default_models"] = lock_env.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        cfg["lock_default_models"] = bool(cfg.get("lock_default_models"))
 
     timeout_env = os.environ.get("NINEROUTER_TIMEOUT")
     if timeout_env:
@@ -219,38 +285,85 @@ def resolve_reviewer_model(cfg: dict[str, Any], explicit: str | None = None, fal
     ).strip()
 
 
+def resolve_role_model_guarded(
+    cfg: dict[str, Any],
+    role: str,
+    explicit: str | None = None,
+    session_fallback: str | None = None,
+) -> tuple[str, str | None]:
+    """Resolve model for a role and enforce allowed_models / lock_default_models when enabled.
+
+    Returns (selected_model, guard_note_or_none).
+    """
+    if role == "executor":
+        role_default = resolve_executor_model(cfg, None)
+    elif role == "planner":
+        role_default = resolve_planner_model(cfg, None)
+    elif role == "reviewer":
+        role_default = resolve_reviewer_model(cfg, None, fallback=session_fallback)
+    else:
+        role_default = resolve_executor_model(cfg, None)
+
+    req = str(explicit or "").strip()
+    if not req:
+        return role_default, None
+
+    allowed = _normalize_model_list(cfg.get("allowed_models"))
+    locked = bool(cfg.get("lock_default_models"))
+
+    if allowed:
+        if req in allowed:
+            return req, None
+        enforced = role_default if role_default else allowed[0]
+        note = (
+            f"Blocked unauthorized model override '{req}' (not in allowed_models={allowed}); "
+            f"enforced configured {role} model '{enforced}'."
+        )
+        return enforced, note
+
+    if locked and role_default and req != role_default:
+        note = (
+            f"Blocked model override '{req}' (lock_default_models=true); "
+            f"enforced configured {role} model '{role_default}'."
+        )
+        return role_default, note
+
+    return req, None
+
+
 def save_config_fields(updates: dict[str, Any]) -> dict[str, Any]:
-    existing: dict[str, Any] = {}
-    if CONFIG_PATH.is_file():
-        try:
-            existing = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if not isinstance(existing, dict):
+    with CONFIG_LOCK:
+        existing: dict[str, Any] = {}
+        if CONFIG_PATH.is_file():
+            try:
+                existing = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if not isinstance(existing, dict):
+                    existing = {}
+            except Exception:
                 existing = {}
-        except Exception:
-            existing = {}
 
-    for k, v in updates.items():
-        if v is None:
-            existing.pop(k, None)
-        else:
-            existing[k] = v
+        for k, v in updates.items():
+            if v is None:
+                existing.pop(k, None)
+            else:
+                existing[k] = v
 
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(CONFIG_DIR, 0o700)
-    tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(existing, fh, indent=2)
-            fh.write("\n")
-    except Exception:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(CONFIG_DIR, 0o700)
+        tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            tmp_path.unlink(missing_ok=True)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(existing, fh, indent=2)
+                fh.write("\n")
         except Exception:
-            pass
-        raise
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, CONFIG_PATH)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, CONFIG_PATH)
     return load_config()
 
 
@@ -384,7 +497,6 @@ def save_session(session: dict[str, Any]) -> None:
     if len(msgs) > MAX_SESSION_MESSAGES:
         if msgs and msgs[0].get("role") == "system":
             tail = msgs[-(MAX_SESSION_MESSAGES - 1) :]
-            # Do not leave an orphaned tool result at the start of the truncated window
             while tail and tail[0].get("role") == "tool":
                 tail = tail[1:]
             session["messages"] = [msgs[0]] + tail
@@ -395,9 +507,15 @@ def save_session(session: dict[str, Any]) -> None:
             session["messages"] = tail
     session["updated_at"] = time.time()
     p = session_path(session["session_id"])
-    fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp_p = p.with_suffix(f".{threading.get_ident()}.tmp")
+    fd = os.open(str(tmp_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(session, fh, indent=2)
+    os.replace(tmp_p, p)
+
+
+class TransientRouterError(RuntimeError):
+    """Raised on retryable/fallback-eligible 9Router errors (429, 5xx, timeout, conn error)."""
 
 
 def http_json(
@@ -422,14 +540,17 @@ def http_json(
             return json.loads(body)
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")[:1500]
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {err_body}") from exc
+        msg = f"HTTP {exc.code} from {url}: {err_body}"
+        if exc.code in TRANSIENT_HTTP_CODES:
+            raise TransientRouterError(msg) from exc
+        raise RuntimeError(msg) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Connection failed to {url}: {exc.reason}") from exc
+        raise TransientRouterError(f"Connection failed to {url}: {exc.reason}") from exc
     except TimeoutError as exc:
-        raise RuntimeError(f"Request timed out after {timeout}s to {url}") from exc
+        raise TransientRouterError(f"Request timed out after {timeout}s to {url}") from exc
 
 
-def call_chat_completion(
+def _single_chat_completion(
     cfg: dict[str, Any],
     model: str,
     messages: list[dict[str, Any]],
@@ -490,6 +611,7 @@ def call_chat_completion(
     usage = resp.get("usage") or {}
 
     return {
+        "requested_model": model,
         "model": resp.get("model") or model,
         "content": str(content).strip(),
         "reasoning": str(reasoning).strip() if reasoning else "",
@@ -497,7 +619,58 @@ def call_chat_completion(
         "finish_reason": finish_reason,
         "usage": usage,
         "elapsed_seconds": elapsed,
+        "fallback_used": False,
     }
+
+
+def call_chat_completion(
+    cfg: dict[str, Any],
+    model: str,
+    messages: list[dict[str, Any]],
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute chat completion with controlled fallback ONLY to configured fallback_models."""
+    try:
+        return _single_chat_completion(
+            cfg=cfg,
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            tools=tools,
+        )
+    except TransientRouterError as primary_exc:
+        fallbacks = [m for m in _normalize_model_list(cfg.get("fallback_models")) if m != model]
+        allowed = _normalize_model_list(cfg.get("allowed_models"))
+        if allowed:
+            fallbacks = [m for m in fallbacks if m in allowed]
+        if not fallbacks:
+            raise
+
+        last_exc: Exception = primary_exc
+        for fb in fallbacks:
+            try:
+                res = _single_chat_completion(
+                    cfg=cfg,
+                    model=fb,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
+                    tools=tools,
+                )
+                res["fallback_used"] = True
+                res["fallback_from"] = model
+                res["fallback_reason"] = str(primary_exc)[:300]
+                return res
+            except TransientRouterError as fb_exc:
+                last_exc = fb_exc
+                continue
+        raise last_exc
 
 
 # ---------------------------------------------------------------------------
@@ -829,6 +1002,9 @@ def tool_status(_args: dict[str, Any]) -> dict[str, Any]:
         "executor_model": resolve_executor_model(cfg) or None,
         "planner_model": resolve_planner_model(cfg) or None,
         "reviewer_model": resolve_reviewer_model(cfg) or None,
+        "allowed_models": cfg.get("allowed_models") or [],
+        "fallback_models": cfg.get("fallback_models") or [],
+        "lock_default_models": bool(cfg.get("lock_default_models")),
         "timeout_seconds": cfg.get("timeout_seconds"),
         "reasoning_effort": cfg.get("reasoning_effort"),
         "config_path": str(CONFIG_PATH),
@@ -874,6 +1050,15 @@ def tool_list_models(args: dict[str, Any]) -> dict[str, Any]:
         )
 
     return {
+        "configured_models": {
+            "default_mode": cfg.get("default_mode"),
+            "executor_model": resolve_executor_model(cfg) or None,
+            "planner_model": resolve_planner_model(cfg) or None,
+            "reviewer_model": resolve_reviewer_model(cfg) or None,
+            "allowed_models": cfg.get("allowed_models") or [],
+            "fallback_models": cfg.get("fallback_models") or [],
+            "lock_default_models": bool(cfg.get("lock_default_models")),
+        },
         "total_catalog_models": len(raw_models),
         "matched_count": len(matched),
         "showing": min(len(matched), limit),
@@ -895,6 +1080,12 @@ def tool_set_default_model(args: dict[str, Any]) -> dict[str, Any]:
         updates["planner_model"] = str(args["planner_model"]).strip()
     if "reviewer_model" in args and args["reviewer_model"] is not None:
         updates["reviewer_model"] = str(args["reviewer_model"]).strip()
+    if "allowed_models" in args:
+        updates["allowed_models"] = _normalize_model_list(args["allowed_models"])
+    if "fallback_models" in args:
+        updates["fallback_models"] = _normalize_model_list(args["fallback_models"])
+    if "lock_default_models" in args and args["lock_default_models"] is not None:
+        updates["lock_default_models"] = bool(args["lock_default_models"])
     if "base_url" in args and args["base_url"] is not None:
         updates["base_url"] = str(args["base_url"]).strip().rstrip("/")
     if "reasoning_effort" in args:
@@ -902,7 +1093,8 @@ def tool_set_default_model(args: dict[str, Any]) -> dict[str, Any]:
         updates["reasoning_effort"] = str(val).strip() if val else None
     if not updates:
         raise ValueError(
-            "Provide at least one of: default_mode, executor_model, planner_model, reviewer_model, base_url, reasoning_effort"
+            "Provide at least one of: default_mode, executor_model, planner_model, reviewer_model, "
+            "allowed_models, fallback_models, lock_default_models, base_url, reasoning_effort"
         )
 
     cfg = save_config_fields(updates)
@@ -914,6 +1106,9 @@ def tool_set_default_model(args: dict[str, Any]) -> dict[str, Any]:
         "executor_model": resolve_executor_model(cfg) or None,
         "planner_model": resolve_planner_model(cfg) or None,
         "reviewer_model": resolve_reviewer_model(cfg) or None,
+        "allowed_models": cfg.get("allowed_models") or [],
+        "fallback_models": cfg.get("fallback_models") or [],
+        "lock_default_models": bool(cfg.get("lock_default_models")),
         "reasoning_effort": cfg.get("reasoning_effort"),
     }
 
@@ -925,9 +1120,8 @@ def tool_delegate(args: dict[str, Any]) -> dict[str, Any]:
     if not instructions:
         raise ValueError("`instructions` is required")
 
-    model = resolve_executor_model(cfg, args.get("model"))
+    model, guard_note = resolve_role_model_guarded(cfg, "executor", args.get("model"))
     sid = sanitize_session_id(args.get("session_id"))
-    session = load_session(sid)
 
     file_block, file_warnings = read_context_files(
         args.get("file_paths"),
@@ -942,34 +1136,43 @@ def tool_delegate(args: dict[str, Any]) -> dict[str, Any]:
         parts.append(f"### ATTACHED FILES\n{file_block}")
     user_msg = "\n\n".join(parts)
 
-    messages: list[dict[str, Any]] = list(session.get("messages") or [])
-    if not messages:
-        messages.append({"role": "system", "content": DELEGATE_WORKER_SYSTEM_PROMPT})
-    messages.append({"role": "user", "content": user_msg})
+    with get_session_lock(sid):
+        session = load_session(sid)
+        messages: list[dict[str, Any]] = list(session.get("messages") or [])
+        if not messages:
+            messages.append({"role": "system", "content": DELEGATE_WORKER_SYSTEM_PROMPT})
+        messages.append({"role": "user", "content": user_msg})
 
-    res = call_chat_completion(
-        cfg=cfg,
-        model=model,
-        messages=messages,
-        temperature=args.get("temperature"),
-        max_tokens=args.get("max_tokens"),
-        reasoning_effort=args.get("reasoning_effort"),
-    )
+        res = call_chat_completion(
+            cfg=cfg,
+            model=model,
+            messages=messages,
+            temperature=args.get("temperature"),
+            max_tokens=args.get("max_tokens"),
+            reasoning_effort=args.get("reasoning_effort"),
+        )
 
-    output_text = res["content"] or res["reasoning"]
-    messages.append({"role": "assistant", "content": output_text})
-    session["messages"] = messages
-    session["executor_model"] = res["model"]
-    save_session(session)
+        output_text = res["content"] or res["reasoning"]
+        messages.append({"role": "assistant", "content": output_text})
+        session["messages"] = messages
+        session["executor_model"] = res["requested_model"]
+        save_session(session)
 
     out: dict[str, Any] = {
         "session_id": sid,
+        "requested_model": res["requested_model"],
         "model": res["model"],
         "elapsed_seconds": res["elapsed_seconds"],
         "finish_reason": res["finish_reason"],
         "usage": res["usage"],
         "result": output_text,
     }
+    if guard_note:
+        out["model_override_blocked"] = guard_note
+    if res.get("fallback_used"):
+        out["fallback_used"] = True
+        out["fallback_from"] = res.get("fallback_from")
+        out["fallback_reason"] = res.get("fallback_reason")
     if file_warnings:
         out["file_warnings"] = file_warnings
     if args.get("include_reasoning") and res["reasoning"]:
@@ -988,9 +1191,8 @@ def tool_execute(args: dict[str, Any]) -> dict[str, Any]:
     allow_write = bool(args.get("allow_write", False))
     allow_shell = bool(args.get("allow_shell", False))
     max_turns = max(1, min(int(args.get("max_turns", 8)), MAX_EXEC_TURNS_LIMIT))
-    model = resolve_executor_model(cfg, args.get("model"))
+    model, guard_note = resolve_role_model_guarded(cfg, "executor", args.get("model"))
     sid = sanitize_session_id(args.get("session_id"))
-    session = load_session(sid)
 
     file_block, file_warnings = read_context_files(
         args.get("file_paths"),
@@ -1012,11 +1214,6 @@ def tool_execute(args: dict[str, Any]) -> dict[str, Any]:
         parts.append(f"### PRE-ATTACHED FILES\n{file_block}")
     user_msg = "\n\n".join(parts)
 
-    messages: list[dict[str, Any]] = list(session.get("messages") or [])
-    if not messages:
-        messages.append({"role": "system", "content": EXECUTOR_AGENT_SYSTEM_PROMPT})
-    messages.append({"role": "user", "content": user_msg})
-
     audit: dict[str, Any] = {
         "files_read": [],
         "files_modified": [],
@@ -1027,99 +1224,118 @@ def tool_execute(args: dict[str, Any]) -> dict[str, Any]:
     t0 = time.monotonic()
     final_text = ""
     last_model = model
+    last_requested = model
+    fallback_events: list[dict[str, Any]] = []
     status = "MAX_TURNS"
     turns_used = 0
 
-    for turn in range(1, max_turns + 1):
-        turns_used = turn
-        res = call_chat_completion(
-            cfg=cfg,
-            model=model,
-            messages=messages,
-            temperature=args.get("temperature"),
-            max_tokens=args.get("max_tokens"),
-            reasoning_effort=args.get("reasoning_effort"),
-            tools=tools,
-        )
-        last_model = res["model"]
-        u = res.get("usage") or {}
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            if isinstance(u.get(k), int):
-                usage_total[k] += u[k]
+    with get_session_lock(sid):
+        session = load_session(sid)
+        messages: list[dict[str, Any]] = list(session.get("messages") or [])
+        if not messages:
+            messages.append({"role": "system", "content": EXECUTOR_AGENT_SYSTEM_PROMPT})
+        messages.append({"role": "user", "content": user_msg})
 
-        tool_calls = res.get("tool_calls") or []
-        if tool_calls:
-            assistant_msg: dict[str, Any] = {
-                "role": "assistant",
-                "content": res["content"] or "",
-                "tool_calls": tool_calls,
-            }
-            messages.append(assistant_msg)
-
-            for tc in tool_calls:
-                tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
-                fn_obj = tc.get("function") or {}
-                fn_name = str(fn_obj.get("name") or "")
-                raw_args = fn_obj.get("arguments")
-                if isinstance(raw_args, dict):
-                    parsed_args = raw_args
-                elif isinstance(raw_args, str) and raw_args.strip():
-                    try:
-                        parsed_args = json.loads(raw_args)
-                    except json.JSONDecodeError as exc:
-                        parsed_args = None
-                        tool_res = {"error": f"Invalid JSON arguments for {fn_name}: {exc}"}
-                else:
-                    parsed_args = {}
-
-                if parsed_args is not None:
-                    try:
-                        tool_res = run_workspace_tool(
-                            name=fn_name,
-                            args=parsed_args,
-                            workspace_root=workspace_root,
-                            allow_write=allow_write,
-                            allow_shell=allow_shell,
-                            audit=audit,
-                        )
-                    except Exception as exc:
-                        tool_res = {"error": str(exc)}
-
-                audit["trace"].append(
+        for turn in range(1, max_turns + 1):
+            turns_used = turn
+            res = call_chat_completion(
+                cfg=cfg,
+                model=model,
+                messages=messages,
+                temperature=args.get("temperature"),
+                max_tokens=args.get("max_tokens"),
+                reasoning_effort=args.get("reasoning_effort"),
+                tools=tools,
+            )
+            last_model = res["model"]
+            last_requested = res["requested_model"]
+            if res.get("fallback_used"):
+                fallback_events.append(
                     {
                         "turn": turn,
-                        "tool": fn_name,
-                        "ok": "error" not in tool_res,
-                        "arg_keys": sorted(parsed_args.keys()) if isinstance(parsed_args, dict) else [],
+                        "from": res.get("fallback_from"),
+                        "to": res["requested_model"],
+                        "reason": res.get("fallback_reason"),
                     }
                 )
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc_id,
-                        "content": json.dumps(tool_res, ensure_ascii=False),
-                    }
-                )
-            continue
+            u = res.get("usage") or {}
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                if isinstance(u.get(k), int):
+                    usage_total[k] += u[k]
 
-        # No tool calls -> final answer for this execution hand-off
-        final_text = res["content"] or res["reasoning"]
-        messages.append({"role": "assistant", "content": final_text})
-        status = "COMPLETED"
-        for ln in [x.strip() for x in final_text.splitlines() if x.strip()][:5]:
-            m = re.match(r"^(?:\*\*)?STATUS(?:\*\*)?\s*:\s*(COMPLETED|NEEDS_PLANNER)\b", ln, re.IGNORECASE)
-            if m:
-                status = m.group(1).upper()
-                break
-        break
+            tool_calls = res.get("tool_calls") or []
+            if tool_calls:
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": res["content"] or "",
+                    "tool_calls": tool_calls,
+                }
+                messages.append(assistant_msg)
 
-    session["messages"] = messages
-    session["executor_model"] = last_model
-    save_session(session)
+                for tc in tool_calls:
+                    tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+                    fn_obj = tc.get("function") or {}
+                    fn_name = str(fn_obj.get("name") or "")
+                    raw_args = fn_obj.get("arguments")
+                    if isinstance(raw_args, dict):
+                        parsed_args = raw_args
+                    elif isinstance(raw_args, str) and raw_args.strip():
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except json.JSONDecodeError as exc:
+                            parsed_args = None
+                            tool_res = {"error": f"Invalid JSON arguments for {fn_name}: {exc}"}
+                    else:
+                        parsed_args = {}
+
+                    if parsed_args is not None:
+                        try:
+                            tool_res = run_workspace_tool(
+                                name=fn_name,
+                                args=parsed_args,
+                                workspace_root=workspace_root,
+                                allow_write=allow_write,
+                                allow_shell=allow_shell,
+                                audit=audit,
+                            )
+                        except Exception as exc:
+                            tool_res = {"error": str(exc)}
+
+                    audit["trace"].append(
+                        {
+                            "turn": turn,
+                            "tool": fn_name,
+                            "ok": "error" not in tool_res,
+                            "arg_keys": sorted(parsed_args.keys()) if isinstance(parsed_args, dict) else [],
+                        }
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": json.dumps(tool_res, ensure_ascii=False),
+                        }
+                    )
+                continue
+
+            final_text = res["content"] or res["reasoning"]
+            messages.append({"role": "assistant", "content": final_text})
+            status = "COMPLETED"
+            for ln in [x.strip() for x in final_text.splitlines() if x.strip()][:5]:
+                m = re.match(r"^(?:\*\*)?STATUS(?:\*\*)?\s*:\s*(COMPLETED|NEEDS_PLANNER)\b", ln, re.IGNORECASE)
+                if m:
+                    status = m.group(1).upper()
+                    break
+            break
+
+        session["messages"] = messages
+        session["executor_model"] = last_requested
+        save_session(session)
 
     out: dict[str, Any] = {
         "session_id": sid,
         "status": status,
+        "requested_model": last_requested,
         "model": last_model,
         "workspace_root": str(workspace_root),
         "allow_write": allow_write,
@@ -1133,6 +1349,10 @@ def tool_execute(args: dict[str, Any]) -> dict[str, Any]:
         "tool_trace": audit["trace"],
         "report": final_text or "Reached max_turns before emitting a final summary. Inspect tool_trace and files_modified.",
     }
+    if guard_note:
+        out["model_override_blocked"] = guard_note
+    if fallback_events:
+        out["fallback_events"] = fallback_events
     if file_warnings:
         out["file_warnings"] = file_warnings
     return out
@@ -1144,9 +1364,8 @@ def tool_plan(args: dict[str, Any]) -> dict[str, Any]:
     if not task:
         raise ValueError("`task` is required")
 
-    model = resolve_planner_model(cfg, args.get("model"))
+    model, guard_note = resolve_role_model_guarded(cfg, "planner", args.get("model"))
     sid = sanitize_session_id(args.get("session_id"))
-    session = load_session(sid)
 
     file_block, file_warnings = read_context_files(
         args.get("file_paths"),
@@ -1161,34 +1380,43 @@ def tool_plan(args: dict[str, Any]) -> dict[str, Any]:
         user_parts.append(f"### ATTACHED FILES\n{file_block}")
     user_msg = "\n\n".join(user_parts)
 
-    messages: list[dict[str, Any]] = list(session.get("messages") or [])
-    if not messages:
-        messages.append({"role": "system", "content": PLANNER_SYSTEM_PROMPT})
-    messages.append({"role": "user", "content": user_msg})
+    with get_session_lock(sid):
+        session = load_session(sid)
+        messages: list[dict[str, Any]] = list(session.get("messages") or [])
+        if not messages:
+            messages.append({"role": "system", "content": PLANNER_SYSTEM_PROMPT})
+        messages.append({"role": "user", "content": user_msg})
 
-    res = call_chat_completion(
-        cfg=cfg,
-        model=model,
-        messages=messages,
-        temperature=args.get("temperature"),
-        max_tokens=args.get("max_tokens"),
-        reasoning_effort=args.get("reasoning_effort"),
-    )
+        res = call_chat_completion(
+            cfg=cfg,
+            model=model,
+            messages=messages,
+            temperature=args.get("temperature"),
+            max_tokens=args.get("max_tokens"),
+            reasoning_effort=args.get("reasoning_effort"),
+        )
 
-    assistant_text = res["content"] or res["reasoning"]
-    messages.append({"role": "assistant", "content": assistant_text})
-    session["messages"] = messages
-    session["planner_model"] = res["model"]
-    save_session(session)
+        assistant_text = res["content"] or res["reasoning"]
+        messages.append({"role": "assistant", "content": assistant_text})
+        session["messages"] = messages
+        session["planner_model"] = res["requested_model"]
+        save_session(session)
 
     out: dict[str, Any] = {
         "session_id": sid,
+        "requested_model": res["requested_model"],
         "model": res["model"],
         "elapsed_seconds": res["elapsed_seconds"],
         "finish_reason": res["finish_reason"],
         "usage": res["usage"],
         "plan": assistant_text,
     }
+    if guard_note:
+        out["model_override_blocked"] = guard_note
+    if res.get("fallback_used"):
+        out["fallback_used"] = True
+        out["fallback_from"] = res.get("fallback_from")
+        out["fallback_reason"] = res.get("fallback_reason")
     if file_warnings:
         out["file_warnings"] = file_warnings
     if args.get("include_reasoning") and res["reasoning"]:
@@ -1206,9 +1434,6 @@ def tool_review(args: dict[str, Any]) -> dict[str, Any]:
     phase = str(args.get("phase") or "final_review").strip().lower()
     if phase not in ("replan", "final_review", "checkpoint"):
         phase = "final_review"
-
-    session = load_session(sid)
-    model = resolve_reviewer_model(cfg, args.get("model"), fallback=session.get("planner_model"))
 
     file_block, file_warnings = read_context_files(
         args.get("file_paths"),
@@ -1229,41 +1454,53 @@ def tool_review(args: dict[str, Any]) -> dict[str, Any]:
     )
     user_msg = "\n\n".join(parts)
 
-    messages: list[dict[str, Any]] = list(session.get("messages") or [])
-    messages.append({"role": "system", "content": REVIEWER_SYSTEM_PROMPT})
-    messages.append({"role": "user", "content": user_msg})
+    with get_session_lock(sid):
+        session = load_session(sid)
+        model, guard_note = resolve_role_model_guarded(
+            cfg, "reviewer", args.get("model"), session_fallback=session.get("planner_model")
+        )
+        messages: list[dict[str, Any]] = list(session.get("messages") or [])
+        messages.append({"role": "system", "content": REVIEWER_SYSTEM_PROMPT})
+        messages.append({"role": "user", "content": user_msg})
 
-    res = call_chat_completion(
-        cfg=cfg,
-        model=model,
-        messages=messages,
-        temperature=args.get("temperature"),
-        max_tokens=args.get("max_tokens"),
-        reasoning_effort=args.get("reasoning_effort"),
-    )
+        res = call_chat_completion(
+            cfg=cfg,
+            model=model,
+            messages=messages,
+            temperature=args.get("temperature"),
+            max_tokens=args.get("max_tokens"),
+            reasoning_effort=args.get("reasoning_effort"),
+        )
 
-    review_text = res["content"] or res["reasoning"]
-    verdict = "UNKNOWN"
-    for ln in [x.strip() for x in review_text.splitlines() if x.strip()][:5]:
-        m = re.match(r"^(?:\*\*)?VERDICT(?:\*\*)?\s*:\s*(DONE|CONTINUE|REPLAN)\b", ln, re.IGNORECASE)
-        if m:
-            verdict = m.group(1).upper()
-            break
+        review_text = res["content"] or res["reasoning"]
+        verdict = "UNKNOWN"
+        for ln in [x.strip() for x in review_text.splitlines() if x.strip()][:5]:
+            m = re.match(r"^(?:\*\*)?VERDICT(?:\*\*)?\s*:\s*(DONE|CONTINUE|REPLAN)\b", ln, re.IGNORECASE)
+            if m:
+                verdict = m.group(1).upper()
+                break
 
-    messages.append({"role": "assistant", "content": review_text})
-    session["messages"] = messages
-    save_session(session)
+        messages.append({"role": "assistant", "content": review_text})
+        session["messages"] = messages
+        save_session(session)
 
     out: dict[str, Any] = {
         "session_id": sid,
         "phase": phase,
         "verdict": verdict,
+        "requested_model": res["requested_model"],
         "model": res["model"],
         "elapsed_seconds": res["elapsed_seconds"],
         "finish_reason": res["finish_reason"],
         "usage": res["usage"],
         "review": review_text,
     }
+    if guard_note:
+        out["model_override_blocked"] = guard_note
+    if res.get("fallback_used"):
+        out["fallback_used"] = True
+        out["fallback_from"] = res.get("fallback_from")
+        out["fallback_reason"] = res.get("fallback_reason")
     if file_warnings:
         out["file_warnings"] = file_warnings
     if args.get("include_reasoning") and res["reasoning"]:
@@ -1277,7 +1514,7 @@ def tool_chat(args: dict[str, Any]) -> dict[str, Any]:
     if not prompt:
         raise ValueError("`prompt` is required")
 
-    model = resolve_executor_model(cfg, args.get("model"))
+    model, guard_note = resolve_role_model_guarded(cfg, "chat", args.get("model"))
     system_prompt = str(args.get("system_prompt") or "").strip()
     use_session = bool(args.get("session_id"))
     sid = sanitize_session_id(args.get("session_id")) if use_session else None
@@ -1288,31 +1525,43 @@ def tool_chat(args: dict[str, Any]) -> dict[str, Any]:
     )
     user_msg = prompt if not file_block else f"{prompt}\n\n### ATTACHED FILES\n{file_block}"
 
-    messages: list[dict[str, Any]] = []
-    session = None
     if sid:
-        session = load_session(sid)
-        messages = list(session.get("messages") or [])
-    if system_prompt and not any(m.get("role") == "system" for m in messages):
-        messages.insert(0, {"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": user_msg})
+        with get_session_lock(sid):
+            session = load_session(sid)
+            messages: list[dict[str, Any]] = list(session.get("messages") or [])
+            if system_prompt and not any(m.get("role") == "system" for m in messages):
+                messages.insert(0, {"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": user_msg})
 
-    res = call_chat_completion(
-        cfg=cfg,
-        model=model,
-        messages=messages,
-        temperature=args.get("temperature"),
-        max_tokens=args.get("max_tokens"),
-        reasoning_effort=args.get("reasoning_effort"),
-    )
-
-    reply_text = res["content"] or res["reasoning"]
-    if session is not None:
-        messages.append({"role": "assistant", "content": reply_text})
-        session["messages"] = messages
-        save_session(session)
+            res = call_chat_completion(
+                cfg=cfg,
+                model=model,
+                messages=messages,
+                temperature=args.get("temperature"),
+                max_tokens=args.get("max_tokens"),
+                reasoning_effort=args.get("reasoning_effort"),
+            )
+            reply_text = res["content"] or res["reasoning"]
+            messages.append({"role": "assistant", "content": reply_text})
+            session["messages"] = messages
+            save_session(session)
+    else:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_msg})
+        res = call_chat_completion(
+            cfg=cfg,
+            model=model,
+            messages=messages,
+            temperature=args.get("temperature"),
+            max_tokens=args.get("max_tokens"),
+            reasoning_effort=args.get("reasoning_effort"),
+        )
+        reply_text = res["content"] or res["reasoning"]
 
     out: dict[str, Any] = {
+        "requested_model": res["requested_model"],
         "model": res["model"],
         "elapsed_seconds": res["elapsed_seconds"],
         "finish_reason": res["finish_reason"],
@@ -1321,6 +1570,12 @@ def tool_chat(args: dict[str, Any]) -> dict[str, Any]:
     }
     if sid:
         out["session_id"] = sid
+    if guard_note:
+        out["model_override_blocked"] = guard_note
+    if res.get("fallback_used"):
+        out["fallback_used"] = True
+        out["fallback_from"] = res.get("fallback_from")
+        out["fallback_reason"] = res.get("fallback_reason")
     if file_warnings:
         out["file_warnings"] = file_warnings
     if args.get("include_reasoning") and res["reasoning"]:
@@ -1328,15 +1583,21 @@ def tool_chat(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+MODEL_PARAM_DESC = (
+    "LEAVE OMITTED to use the user's configured default model from config.json. "
+    "Only pass this when the user explicitly names a different model ID in their prompt; "
+    "when allowed_models or lock_default_models is active, unauthorized overrides are automatically blocked."
+)
+
 MCP_TOOLS = [
     {
         "name": "ninerouter_status",
-        "description": "Check local 9Router connectivity, active orchestration mode (agy-planner vs 9router-planner), configured executor/planner/reviewer models, API key presence (never reveals key), and recent sessions.",
+        "description": "Check local 9Router connectivity, active orchestration mode, configured executor/planner/reviewer models, allowed_models/fallback_models lock settings, API key presence (never reveals key), and recent sessions.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "ninerouter_list_models",
-        "description": "List models exposed by local 9Router (/v1/models) with optional filtering by substring query, owned_by prefix, or reasoning capability.",
+        "description": "List models exposed by local 9Router (/v1/models) with optional filtering by substring query, owned_by prefix, or reasoning capability. Always returns configured_models first.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1349,14 +1610,25 @@ MCP_TOOLS = [
     },
     {
         "name": "ninerouter_set_default_model",
-        "description": "Save default_mode ('agy-planner' or '9router-planner'), executor_model, planner_model, reviewer_model, base_url, or reasoning_effort in ~/.config/9router-orchestrator/config.json (never modifies or reveals api_key).",
+        "description": "Save default_mode, executor_model, planner_model, reviewer_model, allowed_models, fallback_models, lock_default_models, base_url, or reasoning_effort in ~/.config/9router-orchestrator/config.json (never modifies or reveals api_key).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "default_mode": {"type": "string", "enum": ["agy-planner", "9router-planner"], "description": "'agy-planner' (Antigravity Neon plans, 9Router executes) or '9router-planner' (9Router plans, Antigravity executes)."},
-                "executor_model": {"type": "string", "description": "Default 9Router model ID for ninerouter_execute and ninerouter_delegate (used in agy-planner mode)."},
-                "planner_model": {"type": "string", "description": "Default 9Router model ID for ninerouter_plan (used in 9router-planner mode)."},
+                "default_mode": {"type": "string", "enum": ["agy-planner", "9router-planner"]},
+                "executor_model": {"type": "string", "description": "Default 9Router model ID for ninerouter_execute and ninerouter_delegate."},
+                "planner_model": {"type": "string", "description": "Default 9Router model ID for ninerouter_plan."},
                 "reviewer_model": {"type": "string", "description": "Default 9Router model ID for ninerouter_review."},
+                "allowed_models": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional allowlist of permitted 9Router model IDs (pass [] to clear).",
+                },
+                "fallback_models": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional ordered fallback model IDs used automatically on transient 429/5xx/timeout errors.",
+                },
+                "lock_default_models": {"type": "boolean", "description": "When true, ignore unauthorized model overrides."},
                 "base_url": {"type": "string", "description": "9Router OpenAI-compatible base URL (default http://127.0.0.1:20128/v1)."},
                 "reasoning_effort": {"type": "string", "description": "Optional reasoning_effort ('low', 'medium', 'high') or empty string to clear."},
             },
@@ -1364,22 +1636,22 @@ MCP_TOOLS = [
     },
     {
         "name": "ninerouter_execute",
-        "description": "Mode agy-planner (Antigravity Neon = Planner, 9Router = Executor): run the configured 9Router Executor model in a workspace-jailed OpenAI tool-calling loop (list/search/read files, plus optional edit/write & shell build/test commands). Returns status (COMPLETED | NEEDS_PLANNER | MAX_TURNS), modified files, command results, and tool trace.",
+        "description": "Mode agy-planner (Antigravity Neon = Planner, 9Router = Executor): run the configured 9Router Executor model in a workspace-jailed OpenAI tool-calling loop. OMIT `model` so the user's configured executor_model is used.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "workspace_root": {"type": "string", "description": "Absolute path to the target project workspace directory (strict jail boundary)."},
-                "instructions": {"type": "string", "description": "Concrete step-by-step plan and verification instructions from the Planner (Antigravity Neon)."},
+                "instructions": {"type": "string", "description": "Concrete step-by-step plan and verification instructions from the Planner."},
                 "plan_context": {"type": "string", "description": "Optional architectural context, constraints, or previous findings."},
                 "file_paths": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional key file paths to pre-attach so the Executor skips initial reads.",
                 },
-                "allow_write": {"type": "boolean", "description": "Allow the 9Router Executor to edit/create files inside workspace_root (default false = read-only exploration)."},
+                "allow_write": {"type": "boolean", "description": "Allow the 9Router Executor to edit/create files inside workspace_root (default false)."},
                 "allow_shell": {"type": "boolean", "description": "Allow the 9Router Executor to run build/test commands inside workspace_root (default false)."},
                 "max_turns": {"type": "integer", "description": "Maximum tool-calling turns (default 8, max 20)."},
-                "model": {"type": "string", "description": "Optional 9Router model ID override (defaults to executor_model)."},
+                "model": {"type": "string", "description": MODEL_PARAM_DESC},
                 "session_id": {"type": "string", "description": "Optional existing session_id to resume after Planner repairs the plan."},
                 "reasoning_effort": {"type": "string"},
                 "temperature": {"type": "number"},
@@ -1390,7 +1662,7 @@ MCP_TOOLS = [
     },
     {
         "name": "ninerouter_delegate",
-        "description": "Mode agy-planner (safe read-only Worker): send Planner instructions and file_paths to the 9Router Worker model to draft code, patches, or analysis without writing to disk; Antigravity (Neon) reviews and applies the edits.",
+        "description": "Mode agy-planner (safe read-only Worker): send Planner instructions and file_paths to the configured 9Router Worker model to draft code, patches, or analysis without writing to disk. OMIT `model` to use executor_model.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1399,10 +1671,10 @@ MCP_TOOLS = [
                 "file_paths": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional absolute file paths attached directly from disk (sensitive files blocked automatically).",
+                    "description": "Optional absolute file paths attached directly from disk.",
                 },
-                "model": {"type": "string", "description": "Optional 9Router model ID override (defaults to executor_model)."},
-                "session_id": {"type": "string", "description": "Optional session_id to iterate on the drafted changes."},
+                "model": {"type": "string", "description": MODEL_PARAM_DESC},
+                "session_id": {"type": "string", "description": "Optional session_id to iterate on drafted changes."},
                 "reasoning_effort": {"type": "string"},
                 "temperature": {"type": "number"},
                 "max_tokens": {"type": "integer"},
@@ -1413,7 +1685,7 @@ MCP_TOOLS = [
     },
     {
         "name": "ninerouter_plan",
-        "description": "Mode 9router-planner: ask the configured 9Router Planner model to produce a structured execution plan, verification checks, and replan triggers. Returns a stateful session_id.",
+        "description": "Mode 9router-planner: ask the configured 9Router Planner model to produce a structured execution plan, verification checks, and replan triggers. OMIT `model` to use planner_model.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1424,7 +1696,7 @@ MCP_TOOLS = [
                     "items": {"type": "string"},
                     "description": "Optional absolute paths to relevant source files to attach directly from disk.",
                 },
-                "model": {"type": "string", "description": "Optional 9Router model ID override."},
+                "model": {"type": "string", "description": MODEL_PARAM_DESC},
                 "session_id": {"type": "string", "description": "Optional existing orchestrator session_id to continue."},
                 "reasoning_effort": {"type": "string"},
                 "temperature": {"type": "number"},
@@ -1436,7 +1708,7 @@ MCP_TOOLS = [
     },
     {
         "name": "ninerouter_review",
-        "description": "Ask the configured 9Router Reviewer/Planner model to inspect diffs, test outputs, or errors and return VERDICT (DONE | CONTINUE | REPLAN) with concrete fixes.",
+        "description": "Ask the configured 9Router Cross-Reviewer/Planner model to inspect diffs, test outputs, or errors and return VERDICT (DONE | CONTINUE | REPLAN). OMIT `model` to use reviewer_model.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1454,7 +1726,7 @@ MCP_TOOLS = [
                     "items": {"type": "string"},
                     "description": "Optional modified or newly relevant file paths to attach.",
                 },
-                "model": {"type": "string", "description": "Optional 9Router model ID override."},
+                "model": {"type": "string", "description": MODEL_PARAM_DESC},
                 "reasoning_effort": {"type": "string"},
                 "temperature": {"type": "number"},
                 "max_tokens": {"type": "integer"},
@@ -1465,12 +1737,12 @@ MCP_TOOLS = [
     },
     {
         "name": "ninerouter_chat",
-        "description": "Send a direct prompt to any 9Router model for second opinions, analysis, or ad-hoc delegation.",
+        "description": "Send a direct prompt to a 9Router model for second opinions or ad-hoc analysis. OMIT `model` to use the configured default model.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "Prompt to send to the 9Router model."},
-                "model": {"type": "string", "description": "9Router model ID (defaults to executor_model)."},
+                "model": {"type": "string", "description": MODEL_PARAM_DESC},
                 "system_prompt": {"type": "string", "description": "Optional system instruction."},
                 "file_paths": {
                     "type": "array",
@@ -1592,35 +1864,59 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
     return err(-32601, f"Method not found: {method}")
 
 
+def send_json(obj: dict[str, Any]) -> None:
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with STDOUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def process_message(msg: dict[str, Any]) -> None:
+    try:
+        resp = handle_request(msg)
+    except Exception as exc:
+        log_err(f"Unhandled error: {exc}")
+        req_id = msg.get("id")
+        resp = (
+            {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}
+            if req_id is not None
+            else None
+        )
+    if resp is not None:
+        send_json(resp)
+
+
 def main() -> None:
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
-            continue
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT_REQUESTS)
+    futures: list[concurrent.futures.Future[Any]] = []
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                continue
 
-        if not isinstance(msg, dict):
-            continue
-        try:
-            resp = handle_request(msg)
-        except Exception as exc:
-            log_err(f"Unhandled error: {exc}")
-            req_id = msg.get("id")
-            resp = (
-                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}
-                if req_id is not None
-                else None
-            )
+            if not isinstance(msg, dict):
+                continue
 
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            # Keep initialize synchronous so protocol handshake completes before subsequent tool calls
+            if msg.get("method") in ("initialize", "notifications/initialized"):
+                process_message(msg)
+            else:
+                futures.append(pool.submit(process_message, msg))
+                if len(futures) > 64:
+                    futures = [f for f in futures if not f.done()]
+    finally:
+        for f in futures:
+            try:
+                f.result()
+            except Exception as exc:
+                log_err(f"Worker exception: {exc}")
+        pool.shutdown(wait=True)
 
 
 if __name__ == "__main__":

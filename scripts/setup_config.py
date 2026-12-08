@@ -15,6 +15,7 @@ import ninerouter_mcp as mcp  # noqa: E402
 
 def cmd_list_models(query: str, reasoning_only: bool, limit: int) -> int:
     res = mcp.tool_list_models({"query": query, "reasoning_only": reasoning_only, "limit": limit})
+    print("Configured:", json.dumps(res["configured_models"]))
     print(f"Total catalog: {res['total_catalog_models']} | Matched: {res['matched_count']} (showing {res['showing']})")
     print("Owners:", ", ".join(f"{k}({v})" for k, v in res["owners_summary"].items()))
     for m in res["models"]:
@@ -46,14 +47,14 @@ def cmd_test() -> int:
         return 1
     role = "executor" if mode == "agy-planner" else "planner"
     print(f"\n[INFO] Testing chat completion ({mode}, {role}={model}) ...")
-    res = mcp.tool_chat({"prompt": "Reply with exactly: OK_9ROUTER", "model": model, "max_tokens": 32})
+    res = mcp.tool_chat({"prompt": "Reply with exactly: OK_9ROUTER", "max_tokens": 64})
     print(f"[OK] Model={res['model']} ({res['elapsed_seconds']}s) -> {res['response'][:200]}")
     return 0
 
 
 def interactive_setup() -> int:
     cfg = mcp.load_config()
-    print("=== 9Router Orchestrator Setup (v1.1.0) ===")
+    print("=== 9Router Orchestrator Setup (v1.2.0) ===")
     print(f"Config file: {mcp.CONFIG_PATH} (permissions 0600)\n")
 
     base_url = input(f"9Router Base URL [{cfg['base_url']}]: ").strip() or cfg["base_url"]
@@ -66,15 +67,19 @@ def interactive_setup() -> int:
         print("[WARN] Invalid mode, falling back to agy-planner")
         mode = "agy-planner"
 
-    updates: dict[str, str] = {"base_url": base_url.rstrip("/"), "default_mode": mode}
+    updates: dict[str, object] = {"base_url": base_url.rstrip("/"), "default_mode": mode}
     if api_key:
         updates["api_key"] = api_key
 
     if mode == "agy-planner":
         cur_exec = mcp.resolve_executor_model(cfg)
+        cur_rev = mcp.resolve_reviewer_model(cfg)
         executor = input(f"9Router Executor Model ID [{cur_exec}]: ").strip() or cur_exec
+        reviewer = input(f"9Router Cross-Reviewer Model ID [{cur_rev}]: ").strip() or cur_rev
         if executor:
             updates["executor_model"] = executor
+        if reviewer:
+            updates["reviewer_model"] = reviewer
     else:
         cur_plan = mcp.resolve_planner_model(cfg)
         planner = input(f"9Router Planner Model ID [{cur_plan}]: ").strip() or cur_plan
@@ -101,7 +106,11 @@ def main() -> int:
     )
     parser.add_argument("--executor", help="Default 9Router Executor model ID (for agy-planner mode)")
     parser.add_argument("--planner", help="Default 9Router Planner model ID (for 9router-planner mode)")
-    parser.add_argument("--reviewer", help="Optional 9Router Reviewer model ID")
+    parser.add_argument("--reviewer", help="Optional 9Router Cross-Reviewer model ID")
+    parser.add_argument("--allowed-models", help="Comma-separated allowlist of permitted 9Router model IDs (empty string clears)")
+    parser.add_argument("--fallback-models", help="Comma-separated fallback model IDs for transient 429/5xx/timeout (empty clears)")
+    parser.add_argument("--lock-models", action="store_true", help="Lock role defaults so agents cannot override with unapproved models")
+    parser.add_argument("--unlock-models", action="store_true", help="Disable model override lock")
     parser.add_argument("--reasoning-effort", help="Optional reasoning_effort (low/medium/high)")
     parser.add_argument("--list-models", nargs="?", const="", help="List models from 9Router (optional substring filter)")
     parser.add_argument("--reasoning-only", action="store_true", help="Filter --list-models to reasoning models")
@@ -112,7 +121,7 @@ def main() -> int:
     if args.list_models is not None:
         return cmd_list_models(args.list_models, args.reasoning_only, args.limit)
 
-    updates = {}
+    updates: dict[str, object] = {}
     if args.base_url:
         updates["base_url"] = args.base_url.rstrip("/")
     if args.mode:
@@ -123,6 +132,14 @@ def main() -> int:
         updates["planner_model"] = args.planner.strip()
     if args.reviewer:
         updates["reviewer_model"] = args.reviewer.strip()
+    if args.allowed_models is not None:
+        updates["allowed_models"] = mcp._normalize_model_list(args.allowed_models)
+    if args.fallback_models is not None:
+        updates["fallback_models"] = mcp._normalize_model_list(args.fallback_models)
+    if args.lock_models:
+        updates["lock_default_models"] = True
+    if args.unlock_models:
+        updates["lock_default_models"] = False
     if args.reasoning_effort is not None:
         updates["reasoning_effort"] = args.reasoning_effort.strip() or None
 
