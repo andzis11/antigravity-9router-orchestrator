@@ -155,6 +155,10 @@ See [docs/architecture.md](docs/architecture.md) for protocol details, session s
 ./uninstall.sh --purge  # Removes plugin files, local config, and cached sessions
 ```
 
+## Author
+
+Created by [andzis](https://github.com/andzis11).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

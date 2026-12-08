@@ -4,7 +4,7 @@
   "version": "1.1.0",
   "description": "Pair Google Antigravity (for example, Gemini 4 Neon as Planner and Verifier) with local 9Router models as Executor and Cross-Reviewer over a zero-dependency stdio MCP server.",
   "author": {
-    "name": "andzis11",
+    "name": "andzis",
     "url": "https://github.com/andzis11"
   },
   "homepage": "https://github.com/andzis11/antigravity-9router-orchestrator",
