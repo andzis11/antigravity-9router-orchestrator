@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "ninerouter": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/ABSOLUTE/PATH/TO/.gemini/config/plugins/9router-orchestrator/scripts/ninerouter_mcp.py"
+      ]
+    }
+  }
+}
