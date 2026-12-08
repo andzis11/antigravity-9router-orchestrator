@@ -26,7 +26,8 @@ antigravity-9router-orchestrator/
 
 `ninerouter_mcp.py` speaks newline-delimited JSON-RPC 2.0 over `stdin` and `stdout`, negotiating MCP protocol versions `2025-03-26` and `2024-11-05`:
 
-- Handshake: `initialize` followed by `notifications/initialized` (ignored cleanly with no response).
+- Handshake: `initialize` followed by `notifications/initialized` (processed synchronously so protocol negotiation finishes first).
+- Concurrency: subsequent JSON-RPC requests dispatch onto a `ThreadPoolExecutor` (`MAX_CONCURRENT_REQUESTS = 8`) with synchronized `stdout` writes and per-session file locks, so a multi-minute `ninerouter_execute` call never blocks `ninerouter_status` or parallel conversations.
 - Discovery: `tools/list` returns all 8 `ninerouter_*` tools; `resources/list` and `resources/read` expose `ninerouter://status`.
 - Diagnostics: Internal error messages go to `stderr` only so `stdout` always contains valid JSON-RPC frames.
 
@@ -34,9 +35,14 @@ antigravity-9router-orchestrator/
 
 Configuration loads on every tool invocation in this order (higher priority overrides lower):
 
-1. Environment variables: `NINEROUTER_BASE_URL`, `NINEROUTER_API_KEY`, `NINEROUTER_DEFAULT_MODE`, `NINEROUTER_EXECUTOR_MODEL`, `NINEROUTER_PLANNER_MODEL`, `NINEROUTER_REVIEWER_MODEL`, `NINEROUTER_REASONING_EFFORT`, `NINEROUTER_TIMEOUT`.
+1. Environment variables: `NINEROUTER_BASE_URL`, `NINEROUTER_API_KEY`, `NINEROUTER_DEFAULT_MODE`, `NINEROUTER_EXECUTOR_MODEL`, `NINEROUTER_PLANNER_MODEL`, `NINEROUTER_REVIEWER_MODEL`, `NINEROUTER_ALLOWED_MODELS`, `NINEROUTER_FALLBACK_MODELS`, `NINEROUTER_LOCK_MODELS`, `NINEROUTER_REASONING_EFFORT`, `NINEROUTER_TIMEOUT`.
 2. User config file: `~/.config/9router-orchestrator/config.json` (directory `0700`, file `0600`, written atomically via temp file + `os.replace`).
 3. Built-in defaults: `base_url=http://127.0.0.1:20128/v1`, `default_mode=agy-planner`, `timeout_seconds=180`.
+
+Model guard and transient fallback rules:
+
+- When `allowed_models` is non-empty (or `lock_default_models` is `true`), `resolve_role_model_guarded` rejects unapproved `model` overrides passed by an agent, enforces the configured role default, and includes a `model_override_blocked` note in the tool response.
+- When a request fails with HTTP `429`, `500`, `502`, `503`, `504`, a timeout, or a connection error, `call_chat_completion` retries sequentially within `fallback_models` (filtered by `allowed_models` when set).
 
 Model fallback order when optional slots are unset:
 

@@ -80,19 +80,22 @@ Restart Antigravity App or IDE, or open a new `agy` session, so the `ninerouter`
 
 ![Sanitized terminal installation and interactive setup](assets/02-terminal-setup.png)
 
-### Example: fast Executor plus Cross-Reviewer
+### Example: fast Executor plus Cross-Reviewer with model lock
 
-To pair Gemini 4 Neon (Antigravity Planner) with a fast 9Router Executor and a second 9Router model as Cross-Reviewer without re-entering your API key:
+To pair Gemini 4 Neon (Antigravity Planner) with a fast 9Router Executor and a second 9Router model as Cross-Reviewer while locking out random catalog overrides and enabling controlled fallback:
 
 ```bash
 python3 ~/.gemini/config/plugins/9router-orchestrator/scripts/setup_config.py \
   --mode agy-planner \
   --executor ih/mv/deepseek-v4-1-flash-1017 \
   --reviewer ih/zai/glm-5.4 \
+  --allowed-models "ih/mv/deepseek-v4-1-flash-1017,ih/zai/glm-5.4" \
+  --fallback-models "ih/zai/glm-5.4,ih/mv/deepseek-v4-1-flash-1017" \
+  --lock-models \
   --test
 ```
 
-You can also point `--executor` at a 9Router **Combo** created in the 9Router dashboard (`http://127.0.0.1:20128`) so 9Router falls back automatically if one upstream provider hits a rate limit.
+With `--lock-models` and `--allowed-models` active, if an agent tries to pass an unapproved model ID (for example after inspecting a truncated slice of `ninerouter_list_models`), `ninerouter_mcp.py` enforces your configured role model and logs the blocked override. If the primary model hits a transient `429`, `5xx`, or timeout error, `ninerouter_mcp.py` falls back only within `--fallback-models`. You can also point `--executor` at a 9Router **Combo** created in the 9Router dashboard (`http://127.0.0.1:20128`).
 
 ## Usage in Antigravity
 
@@ -138,6 +141,7 @@ The plugin separates credentials, execution boundaries, and code:
 - Every file read, search, edit, and write resolves symlinks and blocks paths escaping `workspace_root` or matching sensitive file patterns (`.env*`, `*.pem`, `*.key`, SSH keys, Antigravity/9Router config files).
 - Write tools (`edit_file`, `write_file`) and shell execution (`run_command`) default to disabled (`allow_write=false`, `allow_shell=false`) and must be enabled explicitly per call by the Planner.
 - `run_command` enforces a command timeout cap (120s), output truncation (16 KB), and a denylist blocking `sudo`, `su`, recursive root deletes, disk formatters, and piped `curl | sh` downloads.
+- Model lock (`allowed_models`, `lock_default_models`, `fallback_models`) prevents agents from silently switching to unrelated 9Router providers during long runs, and a `ThreadPoolExecutor` stdio dispatcher keeps concurrent Antigravity chats responsive while `ninerouter_execute` runs.
 
 See [docs/architecture.md](docs/architecture.md) for protocol details, session storage, and optional always-on or per-project rule setup.
 
